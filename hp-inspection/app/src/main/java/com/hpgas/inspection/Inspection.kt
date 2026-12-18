@@ -86,6 +86,12 @@ object NodeFinder {
     fun norm(s: CharSequence?): String =
         s?.toString()?.trim()?.replace(Regex("\\s+"), " ") ?: ""
 
+    fun boundsOk(node: AccessibilityNodeInfo): Boolean {
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        return r.width() >= 60 && r.height() >= 20
+    }
+
     fun findFirst(root: AccessibilityNodeInfo, pred: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
         val q = ArrayDeque<AccessibilityNodeInfo>()
         q.add(root)
@@ -98,59 +104,47 @@ object NodeFinder {
     }
 
     fun byId(root: AccessibilityNodeInfo, id: String) =
-        findFirst(root) { it.viewIdResourceName == id && it.isEnabled }
+        findFirst(root) { it.viewIdResourceName == id && it.isEnabled && boundsOk(it) }
 
     fun byText(root: AccessibilityNodeInfo, text: String) =
-        findFirst(root) { norm(it.text) == norm(text) && it.isEnabled }
+        findFirst(root) { norm(it.text) == norm(text) && it.isEnabled && boundsOk(it) }
 
     fun byTextContains(root: AccessibilityNodeInfo, text: String) =
-        findFirst(root) { norm(it.text).contains(norm(text), ignoreCase = true) }
+        findFirst(root) { norm(it.text).contains(norm(text), ignoreCase = true) && boundsOk(it) }
 
-    fun click(node: AccessibilityNodeInfo): Boolean {
-        var n: AccessibilityNodeInfo? = node
-        while (n != null) {
-            if (n.isClickable) return n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            n = n.parent
-        }
-        return false
-    }
-
-    fun chooseAnswer(root: AccessibilityNodeInfo, question: String, answer: String): Boolean {
-        val q = byTextContains(root, question) ?: return false
+    fun findAnswerRadio(root: AccessibilityNodeInfo, question: String, answer: String): AccessibilityNodeInfo? {
+        val q = byTextContains(root, question) ?: return null
         var container: AccessibilityNodeInfo? = q.parent
         repeat(5) {
-            if (container == null) return false
+            if (container == null) return null
             val rg = findFirst(container) { it.className == "android.widget.RadioGroup" }
             if (rg != null) {
-                val rb = findFirst(rg) {
+                return findFirst(rg) {
                     it.className == "android.widget.RadioButton" &&
-                    norm(it.text) == answer && it.isEnabled
+                    norm(it.text) == answer && it.isEnabled && boundsOk(it)
                 }
-                if (rb != null) return if (rb.isChecked) true else click(rb)
             }
             container = container.parent
         }
-        return false
+        return null
     }
 
-    fun chooseDropdown(root: AccessibilityNodeInfo, labelContains: String): Boolean {
-        val label = byTextContains(root, labelContains) ?: return false
+    fun chooseDropdown(root: AccessibilityNodeInfo, labelContains: String): AccessibilityNodeInfo? {
+        val label = byTextContains(root, labelContains) ?: return null
         var p: AccessibilityNodeInfo? = label.parent
         repeat(4) {
-            if (p == null) return false
-            val sp = findFirst(p) { it.className == "android.widget.Spinner" && it.isEnabled }
-            if (sp != null) return click(sp)
+            if (p == null) return null
+            val sp = findFirst(p) { it.className == "android.widget.Spinner" && it.isEnabled && boundsOk(it) }
+            if (sp != null) return sp
             p = p.parent
         }
-        return false
+        return null
     }
 
-    fun clickDropdownItem(root: AccessibilityNodeInfo, choice: String): Boolean {
-        val item = findFirst(root) {
-            it.viewIdResourceName == Selectors.TEXT1 && norm(it.text) == choice
+    fun findDropdownItem(root: AccessibilityNodeInfo, choice: String): AccessibilityNodeInfo? =
+        findFirst(root) {
+            it.viewIdResourceName == TEXT1 && norm(it.text) == choice && boundsOk(it)
         }
-        return item != null && click(item)
-    }
 
     fun setText(node: AccessibilityNodeInfo, value: String): Boolean {
         if (!node.isEditable) return false
@@ -172,23 +166,21 @@ object NodeFinder {
         return false
     }
 
-    fun clickHoseValidityField(root: AccessibilityNodeInfo): Boolean {
-        val et = findFirst(root) {
-           it.className == "android.widget.EditText" && norm(it.hintText) == "MMM/YYYY"
+    fun findHoseValidityField(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        findFirst(root) {
+            it.className == "android.widget.EditText" && norm(it.hintText) == "MMM/YYYY" && boundsOk(it)
         }
-        return et != null && click(et)
-    }
 }
 
 class Workflow(private val svc: AccessibilityService) {
     companion object {
         @Volatile var active = false
         @Volatile var lastLog = ""
+        @Volatile var serviceInstance: InspectionAccessibilityService? = null
     }
 
     private val h = Handler(Looper.getMainLooper())
     private var state: State = State.InspectList
-    private var lastAction = 0L
 
     private var cylinderSaved = false
     private var regulatorSaved = false
@@ -203,6 +195,11 @@ class Workflow(private val svc: AccessibilityService) {
     private var cameraBusy = false
     private var signatureSubmitted = false
     private var waitListStart = 0L
+    private var regMakeSelected = false
+    private var regFieldsFilled = false
+    private var personalFilled = false
+
+    private val actionClickTried = mutableSetOf<String>()
 
     enum class State {
         InspectList, Cylinder, Regulator, Hose, HoseDate, HoseEnd,
@@ -210,18 +207,76 @@ class Workflow(private val svc: AccessibilityService) {
         UploadPhoto, CameraPhoto, Signature, SignatureCanvas, Submit, WaitList
     }
 
-    private fun log(m: String) { lastLog = m; android.util.Log.d("HPWorkflow", m) }
-
-    private fun click(node: AccessibilityNodeInfo): Boolean {
-        val ok = NodeFinder.click(node)
-        if (ok) lastAction = System.currentTimeMillis()
-        return ok
+    private fun log(m: String) {
+        lastLog = m
+        android.util.Log.d("HPWorkflow", m)
     }
 
-    private fun clickId(root: AccessibilityNodeInfo, id: String): Boolean =
-        NodeFinder.byId(root, id)?.let { click(it) } ?: false
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (!active) return
+            val root = svc.rootInActiveWindow
+            if (root != null) {
+                val pkg = root.packageName?.toString()
+                if (pkg == Selectors.HP) {
+                    if (NodeFinder.byText(root, Selectors.SAVE_DIALOG_TEXT) != null) {
+                        reliableClick(root, Selectors.OK, "dialog_ok")
+                        log("Dialog OK")
+                    } else {
+                        handleHp(root)
+                    }
+                } else if (pkg == Selectors.CAM) {
+                    handleCamera(root)
+                }
+            }
+            h.postDelayed(this, 550L)
+        }
+    }
 
-    private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long = 300) {
+    fun startTick() {
+        h.removeCallbacks(tickRunnable)
+        h.postDelayed(tickRunnable, 400L)
+    }
+
+    fun onEvent(event: AccessibilityEvent, root: AccessibilityNodeInfo) {
+        if (!active) return
+        h.removeCallbacks(tickRunnable)
+        h.postDelayed(tickRunnable, 250L)
+    }
+
+    private fun tapNode(node: AccessibilityNodeInfo) {
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r.width() <= 0 || r.height() <= 0) return
+        val x = r.exactCenterX()
+        val y = r.exactCenterY()
+        svc.dispatchGesture(
+            GestureDescription.Builder().addStroke(
+                GestureDescription.StrokeDescription(
+                    Path().apply { moveTo(x, y); lineTo(x + 1f, y + 1f) }, 0, 60
+                )
+            ).build(), null, null
+        )
+    }
+
+    // Try ACTION_CLICK on first attempt; if UI doesn't change on next tick, gesture-tap live bounds.
+    private fun reliableClick(node: AccessibilityNodeInfo, key: String) {
+        if (key !in actionClickTried) {
+            actionClickTried.add(key)
+            val ok = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (!ok) tapNode(node)
+        } else {
+            tapNode(node)
+        }
+    }
+
+    private fun reliableClick(root: AccessibilityNodeInfo, id: String, key: String): Boolean {
+        val n = NodeFinder.byId(root, id) ?: return false
+        reliableClick(n, key)
+        return true
+    }
+
+    private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long = 350) {
         svc.dispatchGesture(
             GestureDescription.Builder().addStroke(
                 GestureDescription.StrokeDescription(
@@ -231,32 +286,21 @@ class Workflow(private val svc: AccessibilityService) {
         )
     }
 
-    fun onEvent(event: AccessibilityEvent, root: AccessibilityNodeInfo) {
-        if (!active) return
-        if (System.currentTimeMillis() - lastAction < 350) return
-        val pkg = event.packageName?.toString() ?: return
-
+    private fun handleHp(root: AccessibilityNodeInfo) {
         if (state == State.WaitList && System.currentTimeMillis() - waitListStart > 45_000L) {
-            log("ERROR: ivInspect did not reappear within 45s â€” stopping")
+            log("ERROR: ivInspect did not reappear within 45s — stopping")
             active = false
             return
         }
 
-        if (pkg == Selectors.HP) {
-            if (NodeFinder.byText(root, Selectors.SAVE_DIALOG_TEXT) != null) {
-                clickId(root, Selectors.OK); log("Dialog OK"); return
-            }
-            handleHp(root)
-        } else if (pkg == Selectors.CAM) {
-            handleCamera(root)
-        }
-    }
-
-    private fun handleHp(root: AccessibilityNodeInfo) {
         when (state) {
             State.InspectList -> {
-                if (clickId(root, Selectors.INSPECT)) {
-                    state = State.Cylinder; log("Inspect tapped")
+                val inspect = NodeFinder.byId(root, Selectors.INSPECT)
+                if (inspect != null) {
+                    reliableClick(inspect, "inspect")
+                    state = State.Cylinder
+                    actionClickTried.clear()
+                    log("Inspect tapped")
                 }
             }
             State.Cylinder -> handleCylinder(root)
@@ -275,90 +319,152 @@ class Workflow(private val svc: AccessibilityService) {
             State.Submit -> handleSubmit(root)
             State.WaitList -> {
                 val inspect = NodeFinder.byId(root, Selectors.INSPECT)
-                if (inspect != null && inspect.isEnabled) {
+                if (inspect != null) {
                     state = State.InspectList
-                    log("Back to list â€” ready for next")
+                    actionClickTried.clear()
+                    log("Back to list — ready for next")
                 }
             }
             else -> {}
         }
     }
 
+    // Answers one question per tick. Returns true only when ALL are confirmed checked.
+    private fun ensureAnswers(root: AccessibilityNodeInfo, pairs: List<Pair<String, String>>): Boolean {
+        for ((q, a) in pairs) {
+            val rb = NodeFinder.findAnswerRadio(root, q, a)
+            if (rb == null) {
+                log("Question not found: $q")
+                return false
+            }
+            if (rb.isChecked) continue
+
+            val key = "ans|$q|$a"
+            if (key !in actionClickTried) {
+                actionClickTried.add(key)
+                val ok = rb.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                log("Select $q=$a (${if (ok) "ACTION" else "tap"})")
+                if (!ok) tapNode(rb)
+            } else {
+                tapNode(rb)
+                log("Tap $q=$a")
+            }
+            return false
+        }
+        return true
+    }
+
     private fun handleCylinder(root: AccessibilityNodeInfo) {
-        NodeFinder.chooseAnswer(root, Selectors.Q_CYL_VERTICAL, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_CYL_HOTWATER, "No")
-        NodeFinder.chooseAnswer(root, Selectors.Q_CYL_WHERE, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_CYL_UTENSILS, "No")
-        NodeFinder.chooseAnswer(root, Selectors.Q_CYL_ADDITIONAL, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_CYL_TROLLEY, "Yes")
+        val answers = listOf(
+            Selectors.Q_CYL_VERTICAL to "Yes",
+            Selectors.Q_CYL_HOTWATER to "No",
+            Selectors.Q_CYL_WHERE to "Yes",
+            Selectors.Q_CYL_UTENSILS to "No",
+            Selectors.Q_CYL_ADDITIONAL to "Yes",
+            Selectors.Q_CYL_TROLLEY to "Yes"
+        )
+        if (!ensureAnswers(root, answers)) return
 
         if (!cylinderSaved) {
-            NodeFinder.byId(root, Selectors.SAVE)?.let {
-                click(it); cylinderSaved = true; log("Cylinder Save tapped")
+            if (reliableClick(root, Selectors.SAVE, "cyl_save")) {
+                cylinderSaved = true
+                log("Cylinder Save tapped")
             }
             return
         }
-        val next = NodeFinder.byId(root, Selectors.NEXT)
-        if (next != null && next.isEnabled) {
-            click(next); cylinderSaved = false
-            state = State.Regulator; log("â†’ Regulator")
+
+        if (reliableClick(root, Selectors.NEXT, "cyl_next")) {
+            cylinderSaved = false
+            actionClickTried.clear()
+            state = State.Regulator
+            log("→ Regulator")
         }
     }
 
     private fun handleRegulator(root: AccessibilityNodeInfo) {
-        NodeFinder.chooseAnswer(root, Selectors.Q_REG_AWARE, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_REG_HPGAS, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_REG_BACKEL, "Yes")
+        val answers = listOf(
+            Selectors.Q_REG_AWARE to "Yes",
+            Selectors.Q_REG_HPGAS to "Yes",
+            Selectors.Q_REG_BACKEL to "Yes"
+        )
+        if (!ensureAnswers(root, answers)) return
 
-        val hpclItem = NodeFinder.findFirst(root) {
-            it.viewIdResourceName == Selectors.TEXT1 && NodeFinder.norm(it.text) == "HPCL"
-        }
-        if (hpclItem != null) {
-            NodeFinder.click(hpclItem)
-        } else {
-            NodeFinder.chooseDropdown(root, Selectors.Q_REG_MAKE)
-        }
-
-        NodeFinder.setTextNearLabel(root, Selectors.LBL_BATCH, "Q")
-        NodeFinder.setTextNearLabel(root, Selectors.LBL_SRNO, "A")
-
-        if (!regulatorSaved) {
-            NodeFinder.byId(root, Selectors.SAVE)?.let {
-                click(it); regulatorSaved = true; log("Regulator Save tapped")
+        if (!regMakeSelected) {
+            val hpcl = NodeFinder.findDropdownItem(root, "HPCL")
+            if (hpcl != null) {
+                reliableClick(hpcl, "reg_hpcl")
+                regMakeSelected = true
+                log("HPCL selected")
+                return
+            }
+            val sp = NodeFinder.chooseDropdown(root, Selectors.Q_REG_MAKE)
+            if (sp != null) {
+                reliableClick(sp, "reg_make_spinner")
+                log("Regulator Make dropdown opened")
             }
             return
         }
-        val next = NodeFinder.byId(root, Selectors.NEXT)
-        if (next != null && next.isEnabled) {
-            click(next); regulatorSaved = false; hoseDateSet = false
-            state = State.Hose; log("â†’ Hose")
+
+        if (!regFieldsFilled) {
+            NodeFinder.setTextNearLabel(root, Selectors.LBL_BATCH, "Q")
+            NodeFinder.setTextNearLabel(root, Selectors.LBL_SRNO, "A")
+            regFieldsFilled = true
+            log("Reg Batch/SrNo filled")
+            return
+        }
+
+        if (!regulatorSaved) {
+            if (reliableClick(root, Selectors.SAVE, "reg_save")) {
+                regulatorSaved = true
+                log("Regulator Save tapped")
+            }
+            return
+        }
+
+        if (reliableClick(root, Selectors.NEXT, "reg_next")) {
+            regulatorSaved = false
+            regMakeSelected = false
+            regFieldsFilled = false
+            hoseDateSet = false
+            actionClickTried.clear()
+            state = State.Hose
+            log("→ Hose")
         }
     }
 
     private fun handleHose(root: AccessibilityNodeInfo) {
-        NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_FITTED, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_VALID, "Yes")
+        if (!ensureAnswers(root, listOf(
+                Selectors.Q_HOSE_FITTED to "Yes",
+                Selectors.Q_HOSE_VALID to "Yes"
+            ))) return
 
         if (!hoseDateSet) {
-            if (NodeFinder.clickHoseValidityField(root)) {
-                state = State.HoseDate; log("Opening date picker"); return
+            val field = NodeFinder.findHoseValidityField(root)
+            if (field != null) {
+                reliableClick(field, "hose_date_field")
+                state = State.HoseDate
+                actionClickTried.clear()
+                log("Opening date picker")
+                return
             }
             swipe(800f, 1900f, 800f, 900f, 250)
             return
         }
 
-        NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_COVER, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_LENGTH, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_ROOM, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_CRACKS, "No")
-        NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_CONCEAL, "No")
+        if (!ensureAnswers(root, listOf(
+                Selectors.Q_HOSE_COVER to "Yes",
+                Selectors.Q_HOSE_LENGTH to "Yes",
+                Selectors.Q_HOSE_ROOM to "Yes",
+                Selectors.Q_HOSE_CRACKS to "No",
+                Selectors.Q_HOSE_CONCEAL to "No"
+            ))) return
 
         if (NodeFinder.byTextContains(root, Selectors.Q_HOSE_CHANGE) == null) {
             swipe(800f, 1900f, 800f, 900f, 250)
-        } else {
-            NodeFinder.chooseAnswer(root, Selectors.Q_HOSE_CHANGE, "No")
-            state = State.HoseEnd
+            return
         }
+        if (!ensureAnswers(root, listOf(Selectors.Q_HOSE_CHANGE to "No"))) return
+        state = State.HoseEnd
     }
 
     private fun handleHoseDate(root: AccessibilityNodeInfo) {
@@ -367,7 +473,11 @@ class Workflow(private val svc: AccessibilityService) {
             val y = NodeFinder.findFirst(yearList) {
                 it.viewIdResourceName == Selectors.TEXT1 && NodeFinder.norm(it.text) == "2030"
             }
-            if (y != null) { click(y); log("Year 2030 selected"); return }
+            if (y != null) {
+                reliableClick(y, "year_2030")
+                log("Year 2030 selected")
+                return
+            }
             val r = Rect(); yearList.getBoundsInScreen(r)
             swipe(r.centerX().toFloat(), r.bottom - 100f, r.centerX().toFloat(), r.top + 100f, 300)
             return
@@ -375,65 +485,83 @@ class Workflow(private val svc: AccessibilityService) {
         val yearHdr = NodeFinder.byId(root, Selectors.YEAR_HDR)
         if (yearHdr != null) {
             if (NodeFinder.norm(yearHdr.text) == "2030") {
-                NodeFinder.byId(root, Selectors.OK)?.let {
-                    click(it); log("Date OK â€” 2030 set")
-                }
+                reliableClick(root, Selectors.OK, "year_ok")
+                log("Date OK — 2030 set")
             } else {
-                click(yearHdr); log("Opening year list")
+                reliableClick(yearHdr, "year_hdr")
+                log("Opening year list")
             }
             return
         }
-        val field = NodeFinder.findFirst(root) {
-            it.className == "android.widget.EditText" && NodeFinder.norm(it.hintText) == "MMM/YYYY"
-        }
+        val field = NodeFinder.findHoseValidityField(root)
         if (field != null) {
-            hoseDateSet = true; state = State.Hose; log("Date picker closed â€” resume Hose")
+            hoseDateSet = true
+            actionClickTried.clear()
+            state = State.Hose
+            log("Date picker closed — resume Hose")
         }
     }
 
     private fun handleHoseEnd(root: AccessibilityNodeInfo) {
         if (!hoseSaved) {
-            NodeFinder.byId(root, Selectors.SAVE)?.let {
-                click(it); hoseSaved = true; log("Hose Save tapped")
+            if (reliableClick(root, Selectors.SAVE, "hose_save")) {
+                hoseSaved = true
+                log("Hose Save tapped")
             }
             return
         }
-        val next = NodeFinder.byId(root, Selectors.NEXT)
-        if (next != null && next.isEnabled) {
-            click(next); hoseSaved = false
-            state = State.Stove; log("â†’ Stove")
+        if (reliableClick(root, Selectors.NEXT, "hose_next")) {
+            hoseSaved = false
+            actionClickTried.clear()
+            state = State.Stove
+            log("→ Stove")
         }
     }
 
     private fun handleStove(root: AccessibilityNodeInfo) {
-        NodeFinder.chooseAnswer(root, Selectors.Q_STOVE_TCONN, "No")
-        NodeFinder.chooseAnswer(root, Selectors.Q_STOVE_ABOVE, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_STOVE_ISI, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_STOVE_WORK, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_STOVE_BLUE, "Yes")
+        val answers = listOf(
+            Selectors.Q_STOVE_TCONN to "No",
+            Selectors.Q_STOVE_ABOVE to "Yes",
+            Selectors.Q_STOVE_ISI to "Yes",
+            Selectors.Q_STOVE_WORK to "Yes",
+            Selectors.Q_STOVE_BLUE to "Yes"
+        )
+        if (!ensureAnswers(root, answers)) return
 
         if (!stoveTypeSet) {
-            if (NodeFinder.chooseDropdown(root, Selectors.LBL_STOVE_TYPE)) {
-                state = State.StoveType; log("Stove dropdown opened")
+            val sp = NodeFinder.chooseDropdown(root, Selectors.LBL_STOVE_TYPE)
+            if (sp != null) {
+                reliableClick(sp, "stove_spinner")
+                state = State.StoveType
+                log("Stove dropdown opened")
             }
             return
         }
+
         if (!stoveSaved) {
-            NodeFinder.byId(root, Selectors.SAVE)?.let {
-                click(it); stoveSaved = true; log("Stove Save tapped")
+            if (reliableClick(root, Selectors.SAVE, "stove_save")) {
+                stoveSaved = true
+                log("Stove Save tapped")
             }
             return
         }
-        val next = NodeFinder.byId(root, Selectors.NEXT)
-        if (next != null && next.isEnabled) {
-            click(next); stoveSaved = false; stoveTypeSet = false
-            state = State.General; log("â†’ General")
+
+        if (reliableClick(root, Selectors.NEXT, "stove_next")) {
+            stoveSaved = false
+            stoveTypeSet = false
+            actionClickTried.clear()
+            state = State.General
+            log("→ General")
         }
     }
 
     private fun handleStoveType(root: AccessibilityNodeInfo) {
-        if (NodeFinder.clickDropdownItem(root, "Two Burner")) {
-            stoveTypeSet = true; state = State.Stove
+        val item = NodeFinder.findDropdownItem(root, "Two Burner")
+        if (item != null) {
+            reliableClick(item, "stove_two_burner")
+            stoveTypeSet = true
+            actionClickTried.clear()
+            state = State.Stove
             log("Two Burner selected")
         }
     }
@@ -441,62 +569,90 @@ class Workflow(private val svc: AccessibilityService) {
     private fun handleGeneral(root: AccessibilityNodeInfo) {
         if (!generalLeakFilled) {
             if (NodeFinder.setTextNearLabel(root, Selectors.LBL_LEAK, "k")) {
-                generalLeakFilled = true; log("Leak field filled")
+                generalLeakFilled = true
+                log("Leak field filled")
             }
         }
-        NodeFinder.chooseAnswer(root, Selectors.Q_GEN_MULTI, "No")
-        NodeFinder.chooseAnswer(root, Selectors.Q_GEN_KEROSENE, "No")
-        NodeFinder.chooseAnswer(root, Selectors.Q_GEN_FRIDGE, "Yes")
-        NodeFinder.chooseAnswer(root, Selectors.Q_GEN_FLAME, "No")
+        val answers = listOf(
+            Selectors.Q_GEN_MULTI to "No",
+            Selectors.Q_GEN_KEROSENE to "No",
+            Selectors.Q_GEN_FRIDGE to "Yes",
+            Selectors.Q_GEN_FLAME to "No"
+        )
+        if (!ensureAnswers(root, answers)) return
 
         if (!generalSaved) {
-            NodeFinder.byId(root, Selectors.SAVE)?.let {
-                click(it); generalSaved = true; log("General Save tapped")
+            if (reliableClick(root, Selectors.SAVE, "gen_save")) {
+                generalSaved = true
+                log("General Save tapped")
             }
             return
         }
-        val next = NodeFinder.byId(root, Selectors.NEXT)
-        if (next != null && next.isEnabled) {
-            click(next); generalSaved = false; generalLeakFilled = false
-            state = State.PersonalInfo; log("â†’ Personal Info")
+
+        if (reliableClick(root, Selectors.NEXT, "gen_next")) {
+            generalSaved = false
+            generalLeakFilled = false
+            actionClickTried.clear()
+            state = State.PersonalInfo
+            log("→ Personal Info")
         }
     }
 
     private fun handlePersonal(root: AccessibilityNodeInfo) {
-        NodeFinder.byId(root, Selectors.ET_MOBILE)?.let { NodeFinder.setText(it, "9634578946") }
-        NodeFinder.byId(root, Selectors.ET_BIRTH)?.let { NodeFinder.setText(it, "01011997") }
-        svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-        scrollAttempts = 0
-        state = State.PersonalScroll
-        log("Personal filled â€” scrolling for Save")
+        if (!personalFilled) {
+            NodeFinder.byId(root, Selectors.ET_MOBILE)?.let { NodeFinder.setText(it, "9634578946") }
+            NodeFinder.byId(root, Selectors.ET_BIRTH)?.let { NodeFinder.setText(it, "01011997") }
+            svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            personalFilled = true
+            scrollAttempts = 0
+            state = State.PersonalScroll
+            log("Personal filled — scrolling for Save")
+        }
     }
 
     private fun handlePersonalScroll(root: AccessibilityNodeInfo) {
         val save = NodeFinder.byId(root, Selectors.TXT_SAVE)
         if (save != null && save.isClickable && save.isEnabled) {
-            click(save); state = State.UploadPhoto
-            log("Personal Save tapped â†’ Upload Photo")
+            reliableClick(save, "personal_save")
+            personalFilled = false
+            actionClickTried.clear()
+            state = State.UploadPhoto
+            log("Personal Save tapped → Upload Photo")
             return
         }
-        if (scrollAttempts < 5) {
+        if (scrollAttempts < 6) {
             scrollAttempts++
             swipe(800f, 2100f, 800f, 500f, 500)
-            log("Scroll Personal ($scrollAttempts/5)")
+            log("Scroll Personal ($scrollAttempts/6)")
         } else {
-            log("ERROR: txtsave not visible after 5 scrolls")
+            log("ERROR: txtsave not visible after 6 scrolls")
             active = false
         }
     }
 
     private fun handleUploadPhoto(root: AccessibilityNodeInfo) {
         when (cameraStep) {
-            0 -> if (clickId(root, Selectors.PHOTO1)) { cameraStep = 1; state = State.CameraPhoto; log("Photo 1") }
-            1 -> if (clickId(root, Selectors.PHOTO2)) { cameraStep = 2; state = State.CameraPhoto; log("Photo 2") }
-            2 -> if (clickId(root, Selectors.PHOTO3)) { cameraStep = 3; state = State.CameraPhoto; log("Photo 3") }
-            3 -> if (clickId(root, Selectors.PHOTO4)) { cameraStep = 4; state = State.CameraPhoto; log("Photo 4") }
+            0 -> {
+                val b = NodeFinder.byId(root, Selectors.PHOTO1)
+                if (b != null) { reliableClick(b, "photo1"); cameraStep = 1; state = State.CameraPhoto; log("Photo 1") }
+            }
+            1 -> {
+                val b = NodeFinder.byId(root, Selectors.PHOTO2)
+                if (b != null) { reliableClick(b, "photo2"); cameraStep = 2; state = State.CameraPhoto; log("Photo 2") }
+            }
+            2 -> {
+                val b = NodeFinder.byId(root, Selectors.PHOTO3)
+                if (b != null) { reliableClick(b, "photo3"); cameraStep = 3; state = State.CameraPhoto; log("Photo 3") }
+            }
+            3 -> {
+                val b = NodeFinder.byId(root, Selectors.PHOTO4)
+                if (b != null) { reliableClick(b, "photo4"); cameraStep = 4; state = State.CameraPhoto; log("Photo 4") }
+            }
             4 -> {
                 NodeFinder.byId(root, Selectors.ET_INSTR)?.let { NodeFinder.setText(it, "K") }
-                state = State.Signature; log("Instruction K set â†’ Signature")
+                actionClickTried.clear()
+                state = State.Signature
+                log("Instruction K set → Signature")
             }
         }
     }
@@ -506,21 +662,31 @@ class Workflow(private val svc: AccessibilityService) {
         val shutter = NodeFinder.byId(root, Selectors.SHUTTER)
         if (shutter != null) {
             cameraBusy = true
-            click(shutter)
+            reliableClick(shutter, "shutter_${cameraStep}")
+            log("Shutter tapped")
             h.postDelayed({
                 val r2 = svc.rootInActiveWindow
                 if (r2 != null) {
-                    NodeFinder.byId(r2, Selectors.DONE)?.let { click(it) }
+                    val done = NodeFinder.byId(r2, Selectors.DONE)
+                    if (done != null) {
+                        reliableClick(done, "done_${cameraStep}")
+                        log("Done tapped")
+                    }
                 }
                 state = State.UploadPhoto
-                h.postDelayed({ cameraBusy = false }, 1000)
-            }, 1500)
+                actionClickTried.clear()
+                h.postDelayed({ cameraBusy = false }, 800L)
+            }, 1700L)
         }
     }
 
     private fun handleSignature(root: AccessibilityNodeInfo) {
-        if (clickId(root, Selectors.BTN_SIG)) {
-            state = State.SignatureCanvas; log("Signature dialog opened")
+        val b = NodeFinder.byId(root, Selectors.BTN_SIG)
+        if (b != null) {
+            reliableClick(b, "sig_open")
+            state = State.SignatureCanvas
+            actionClickTried.clear()
+            log("Signature dialog opened")
         }
     }
 
@@ -528,34 +694,51 @@ class Workflow(private val svc: AccessibilityService) {
         if (signatureSubmitted) return
         val canvas = NodeFinder.byId(root, Selectors.SIG_CANVAS) ?: return
         signatureSubmitted = true
-        val r = Rect(); canvas.getBoundsInScreen(r)
+        val r = Rect()
+        canvas.getBoundsInScreen(r)
         svc.dispatchGesture(
             GestureDescription.Builder().addStroke(
                 GestureDescription.StrokeDescription(
                     Path().apply {
                         moveTo(r.exactCenterX(), r.exactCenterY())
-                        lineTo(r.exactCenterX() + 1f, r.exactCenterY() + 1f)
-                    }, 0, 50
+                        lineTo(r.exactCenterX() + 2f, r.exactCenterY() + 1f)
+                    }, 0, 80
                 )
             ).build(), null, null
         )
+        log("Signature canvas tapped")
         h.postDelayed({
-            NodeFinder.byId(svc.rootInActiveWindow ?: return@postDelayed, Selectors.SIG_SUBMIT)?.let {
-                click(it); state = State.Submit
-                log("Signature submitted â†’ Submit")
+            val r2 = svc.rootInActiveWindow
+            if (r2 != null) {
+                reliableClick(r2, Selectors.SIG_SUBMIT, "sig_submit")
+                state = State.Submit
+                actionClickTried.clear()
+                log("Signature submitted → Submit")
             }
-        }, 250)
+        }, 350L)
     }
 
     private fun handleSubmit(root: AccessibilityNodeInfo) {
-        if (clickId(root, Selectors.SUBMIT)) {
-            cylinderSaved = false; regulatorSaved = false; hoseSaved = false
-            hoseDateSet = false; stoveSaved = false; stoveTypeSet = false
-            generalSaved = false; generalLeakFilled = false
-            scrollAttempts = 0; cameraStep = 0; signatureSubmitted = false
+        val b = NodeFinder.byId(root, Selectors.SUBMIT)
+        if (b != null) {
+            reliableClick(b, "final_submit")
+            cylinderSaved = false
+            regulatorSaved = false
+            hoseSaved = false
+            hoseDateSet = false
+            stoveSaved = false
+            stoveTypeSet = false
+            generalSaved = false
+            generalLeakFilled = false
+            regMakeSelected = false
+            regFieldsFilled = false
+            scrollAttempts = 0
+            cameraStep = 0
+            signatureSubmitted = false
+            actionClickTried.clear()
             state = State.WaitList
             waitListStart = System.currentTimeMillis()
-            log("Submitted â€” waiting for list")
+            log("Submitted — waiting for list")
         }
     }
 }
@@ -566,14 +749,13 @@ class InspectionAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         workflow = Workflow(this)
+        Workflow.serviceInstance = this
         Workflow.active = true
-        rootInActiveWindow?.let {
-            val ev = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
-            workflow.onEvent(ev, it)
-        }
+        workflow.startTick()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (!::workflow.isInitialized) return
         val root = rootInActiveWindow ?: return
         workflow.onEvent(event, root)
     }
@@ -599,6 +781,14 @@ class MainActivity : AppCompatActivity() {
             text = "2. Start / Stop Workflow"
             setOnClickListener {
                 Workflow.active = !Workflow.active
+                if (Workflow.active) {
+                    InspectionAccessibilityService.instance?.let { svc ->
+                        if (::svc.workflow.isInitialized) svc.workflow.startTick()
+                    }
+                    Workflow.serviceInstance?.let { svc ->
+                        if (::svc.workflow.isInitialized) svc.workflow.startTick()
+                    }
+                }
                 status.text = "Active: ${Workflow.active}"
             }
         }
