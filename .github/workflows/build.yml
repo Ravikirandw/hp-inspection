@@ -24,11 +24,11 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Install Gradle 8.7
+      - name: Install Gradle 8.11.1
         run: |
-          curl -sSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
+          curl -sSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
           sudo unzip -q /tmp/gradle.zip -d /opt
-          sudo ln -sf /opt/gradle-8.7/bin/gradle /usr/local/bin/gradle
+          sudo ln -sf /opt/gradle-8.11.1/bin/gradle /usr/local/bin/gradle
           gradle --version
 
       - name: Build Debug APK
