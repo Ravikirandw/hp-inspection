@@ -114,19 +114,34 @@ object NodeFinder {
 
     fun findAnswerRadio(root: AccessibilityNodeInfo, question: String, answer: String): AccessibilityNodeInfo? {
         val q = byTextContains(root, question) ?: return null
-        var container: AccessibilityNodeInfo? = q.parent
-        repeat(5) {
-            if (container == null) return null
-            val rg = findFirst(container) { it.className == "android.widget.RadioGroup" }
-            if (rg != null) {
-                return findFirst(rg) {
-                    it.className == "android.widget.RadioButton" &&
-                    norm(it.text) == answer && it.isEnabled && boundsOk(it)
+        val questionBounds = Rect()
+        q.getBoundsInScreen(questionBounds)
+
+        // HP Gas places the question TextView and its RadioGroup in sibling
+        // LinearLayouts. Do not rely on the RadioGroup being an ancestor.
+        var bestGroup: AccessibilityNodeInfo? = null
+        var bestGap = Int.MAX_VALUE
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            if (node.className == "android.widget.RadioGroup" && boundsOk(node)) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                val gap = r.top - questionBounds.bottom
+                if (gap in -10..180 && gap < bestGap) {
+                    bestGap = gap
+                    bestGroup = node
                 }
             }
-            container = container.parent
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
         }
-        return null
+
+        val group = bestGroup ?: return null
+        return findFirst(group) {
+            it.className == "android.widget.RadioButton" &&
+            norm(it.text) == answer && it.isEnabled && boundsOk(it)
+        }
     }
 
     fun chooseDropdown(root: AccessibilityNodeInfo, labelContains: String): AccessibilityNodeInfo? {
