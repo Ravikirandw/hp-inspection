@@ -174,7 +174,7 @@ object NodeFinder {
 
     fun clickHoseValidityField(root: AccessibilityNodeInfo): Boolean {
         val et = findFirst(root) {
-            it.className == "android.widget.EditText" && norm(it.hint) == "MMM/YYYY"
+           it.className == "android.widget.EditText" && norm(it.hintText) == "MMM/YYYY"
         }
         return et != null && click(et)
     }
