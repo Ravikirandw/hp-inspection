@@ -724,8 +724,8 @@ class InspectionAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         workflow = Workflow(this)
         Workflow.serviceInstance = this
-        Workflow.active = true
-        workflow.startTick()
+        // Do not start an inspection automatically when Accessibility is enabled.
+        Workflow.active = false
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
