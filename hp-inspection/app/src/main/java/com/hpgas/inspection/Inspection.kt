@@ -262,16 +262,31 @@ class Workflow(private val svc: AccessibilityService) {
     private fun tapNode(node: AccessibilityNodeInfo) {
         val r = Rect()
         node.getBoundsInScreen(r)
-        if (r.width() <= 0 || r.height() <= 0) return
+        if (r.width() <= 0 || r.height() <= 0) {
+            log("TAP FAILED: invalid bounds " + r)
+            return
+        }
         val x = r.exactCenterX()
         val y = r.exactCenterY()
-        svc.dispatchGesture(
-            GestureDescription.Builder().addStroke(
+        val gesture = GestureDescription.Builder()
+            .addStroke(
                 GestureDescription.StrokeDescription(
-                    Path().apply { moveTo(x, y); lineTo(x + 1f, y + 1f) }, 0, 60
+                    Path().apply { moveTo(x, y); lineTo(x + 0.1f, y + 0.1f) },
+                    0,
+                    120
                 )
-            ).build(), null, null
-        )
+            )
+            .build()
+        val accepted = svc.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) {
+                log("SCREEN TAP completed at " + x.toInt() + "," + y.toInt())
+            }
+            override fun onCancelled(gestureDescription: GestureDescription) {
+                log("SCREEN TAP CANCELLED at " + x.toInt() + "," + y.toInt())
+            }
+        }, null)
+        log("SCREEN TAP " + (if (accepted) "dispatched" else "REJECTED") +
+            " at " + x.toInt() + "," + y.toInt() + " bounds=" + r)
     }
 
     private fun reliableClick(node: AccessibilityNodeInfo, key: String) {
