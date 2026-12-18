@@ -330,6 +330,18 @@ class Workflow(private val svc: AccessibilityService) {
             return
         }
 
+        // The HP Gas screen can advance to Regulator even when the Next
+        // click does not produce the expected state transition. Detect the
+        // visible Regulator question in the active accessibility tree and
+        // recover the workflow state without changing Cylinder answer logic.
+        if (state == State.Cylinder &&
+            NodeFinder.byTextContains(root, Selectors.Q_REG_AWARE) != null) {
+            state = State.Regulator
+            cylinderSaved = false
+            actionClickTried.clear()
+            log("Detected Regulator page — state corrected")
+        }
+
         when (state) {
             State.InspectList -> {
                 val inspect = NodeFinder.byId(root, Selectors.INSPECT)
