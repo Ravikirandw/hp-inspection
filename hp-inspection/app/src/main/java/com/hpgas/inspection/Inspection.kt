@@ -721,6 +721,14 @@ class InspectionAccessibilityService : AccessibilityService() {
     lateinit var workflow: Workflow
         private set
 
+    fun startWorkflow() {
+        if (::workflow.isInitialized) workflow.startTick()
+    }
+
+    fun resumeAfterPersonalInfo() {
+        if (::workflow.isInitialized) workflow.resumeAfterPersonalInfo()
+    }
+
     override fun onServiceConnected() {
         workflow = Workflow(this)
         Workflow.serviceInstance = this
@@ -757,7 +765,7 @@ class MainActivity : AppCompatActivity() {
                 Workflow.active = !Workflow.active
                 if (Workflow.active) {
                     Workflow.serviceInstance?.let { svc ->
-                        if (svc::workflow.isInitialized) svc.workflow.startTick()
+                        svc.startWorkflow()
                     }
                 }
                 status.text = "Active: ${Workflow.active}"
@@ -767,7 +775,7 @@ class MainActivity : AppCompatActivity() {
             text = "3. Resume after Personal Info"
             setOnClickListener {
                 Workflow.serviceInstance?.let { service ->
-                    if (service::workflow.isInitialized) service.workflow.resumeAfterPersonalInfo()
+                    service.resumeAfterPersonalInfo()
                 }
                 status.text = "Active: ${Workflow.active}"
             }
