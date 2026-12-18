@@ -384,7 +384,7 @@ class Workflow(private val svc: AccessibilityService) {
             return
         }
         val field = NodeFinder.findFirst(root) {
-            it.className == "android.widget.EditText" && NodeFinder.norm(it.hint) == "MMM/YYYY"
+            it.className == "android.widget.EditText" && NodeFinder.norm(it.hintText) == "MMM/YYYY"
         }
         if (field != null) {
             hoseDateSet = true; state = State.Hose; log("Date picker closed â€” resume Hose")
