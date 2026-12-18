@@ -337,18 +337,19 @@ class Workflow(private val svc: AccessibilityService) {
             }
             if (rb.isChecked) continue
 
-            val key = "ans|$q|$a"
-            if (key !in actionClickTried) {
-                actionClickTried.add(key)
-                val ok = rb.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                log("Select $q=$a (${if (ok) "ACTION" else "tap"})")
-                if (!ok) tapNode(rb)
-            } else {
-                tapNode(rb)
-                log("Tap $q=$a")
+            // Use a real screen-coordinate tap on the RadioButton itself.
+            // Some HP Gas RadioButtons report ACTION_CLICK success without changing selection.
+            val bounds = Rect()
+            rb.getBoundsInScreen(bounds)
+            if (bounds.width() < 60 || bounds.height() < 20) {
+                log("Radio button has invalid bounds: $q")
+                return false
             }
+            tapNode(rb)
+            log("Tapping $a for: $q at ${bounds.centerX()},${bounds.centerY()} — waiting to verify")
             return false
         }
+        log("All visible answers verified")
         return true
     }
 
