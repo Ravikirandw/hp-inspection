@@ -259,7 +259,6 @@ class Workflow(private val svc: AccessibilityService) {
         )
     }
 
-    // Try ACTION_CLICK on first attempt; if UI doesn't change on next tick, gesture-tap live bounds.
     private fun reliableClick(node: AccessibilityNodeInfo, key: String) {
         if (key !in actionClickTried) {
             actionClickTried.add(key)
@@ -329,7 +328,6 @@ class Workflow(private val svc: AccessibilityService) {
         }
     }
 
-    // Answers one question per tick. Returns true only when ALL are confirmed checked.
     private fun ensureAnswers(root: AccessibilityNodeInfo, pairs: List<Pair<String, String>>): Boolean {
         for ((q, a) in pairs) {
             val rb = NodeFinder.findAnswerRadio(root, q, a)
@@ -782,9 +780,6 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 Workflow.active = !Workflow.active
                 if (Workflow.active) {
-                    InspectionAccessibilityService.instance?.let { svc ->
-                        if (::svc.workflow.isInitialized) svc.workflow.startTick()
-                    }
                     Workflow.serviceInstance?.let { svc ->
                         if (::svc.workflow.isInitialized) svc.workflow.startTick()
                     }
