@@ -143,7 +143,7 @@ object NodeFinder {
 
     fun findDropdownItem(root: AccessibilityNodeInfo, choice: String): AccessibilityNodeInfo? =
         findFirst(root) {
-            it.viewIdResourceName == TEXT1 && norm(it.text) == choice && boundsOk(it)
+            it.viewIdResourceName == Selectors.TEXT1 && norm(it.text) == choice && boundsOk(it)
         }
 
     fun setText(node: AccessibilityNodeInfo, value: String): Boolean {
@@ -597,15 +597,17 @@ class Workflow(private val svc: AccessibilityService) {
     }
 
     private fun handlePersonal(root: AccessibilityNodeInfo) {
-        if (!personalFilled) {
-            NodeFinder.byId(root, Selectors.ET_MOBILE)?.let { NodeFinder.setText(it, "9634578946") }
-            NodeFinder.byId(root, Selectors.ET_BIRTH)?.let { NodeFinder.setText(it, "01011997") }
-            svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            personalFilled = true
-            scrollAttempts = 0
-            state = State.PersonalScroll
-            log("Personal filled — scrolling for Save")
-        }
+        // Personal data is private and must be entered and checked by the user.
+        active = false
+        log("PAUSED: Enter and verify personal details in HP Gas, then tap Resume after Personal Info.")
+    }
+
+    fun resumeAfterPersonalInfo() {
+        state = State.UploadPhoto
+        active = true
+        actionClickTried.clear()
+        startTick()
+        log("Resumed after personal information")
     }
 
     private fun handlePersonalScroll(root: AccessibilityNodeInfo) {
@@ -679,41 +681,15 @@ class Workflow(private val svc: AccessibilityService) {
     }
 
     private fun handleSignature(root: AccessibilityNodeInfo) {
-        val b = NodeFinder.byId(root, Selectors.BTN_SIG)
-        if (b != null) {
-            reliableClick(b, "sig_open")
-            state = State.SignatureCanvas
-            actionClickTried.clear()
-            log("Signature dialog opened")
-        }
+        // A signature is a legal attestation; keep signing and final submission manual.
+        active = false
+        log("PAUSED: Complete the signature yourself in HP Gas. Review and submit manually.")
     }
 
     private fun handleSignatureCanvas(root: AccessibilityNodeInfo) {
-        if (signatureSubmitted) return
-        val canvas = NodeFinder.byId(root, Selectors.SIG_CANVAS) ?: return
-        signatureSubmitted = true
-        val r = Rect()
-        canvas.getBoundsInScreen(r)
-        svc.dispatchGesture(
-            GestureDescription.Builder().addStroke(
-                GestureDescription.StrokeDescription(
-                    Path().apply {
-                        moveTo(r.exactCenterX(), r.exactCenterY())
-                        lineTo(r.exactCenterX() + 2f, r.exactCenterY() + 1f)
-                    }, 0, 80
-                )
-            ).build(), null, null
-        )
-        log("Signature canvas tapped")
-        h.postDelayed({
-            val r2 = svc.rootInActiveWindow
-            if (r2 != null) {
-                reliableClick(r2, Selectors.SIG_SUBMIT, "sig_submit")
-                state = State.Submit
-                actionClickTried.clear()
-                log("Signature submitted → Submit")
-            }
-        }, 350L)
+        // Signature entry and confirmation are intentionally user-controlled.
+        active = false
+        log("PAUSED: Signature entry is manual. Review and submit the inspection yourself.")
     }
 
     private fun handleSubmit(root: AccessibilityNodeInfo) {
@@ -781,8 +757,17 @@ class MainActivity : AppCompatActivity() {
                 Workflow.active = !Workflow.active
                 if (Workflow.active) {
                     Workflow.serviceInstance?.let { svc ->
-                        if (::svc.workflow.isInitialized) svc.workflow.startTick()
+                        if (svc::workflow.isInitialized) svc.workflow.startTick()
                     }
+                }
+                status.text = "Active: ${Workflow.active}"
+            }
+        }
+        val btnResume = Button(this).apply {
+            text = "3. Resume after Personal Info"
+            setOnClickListener {
+                Workflow.serviceInstance?.let { service ->
+                    if (service::workflow.isInitialized) service.workflow.resumeAfterPersonalInfo()
                 }
                 status.text = "Active: ${Workflow.active}"
             }
@@ -791,7 +776,7 @@ class MainActivity : AppCompatActivity() {
             text = "Enable HP Inspection in Accessibility, then Start"
             setPadding(0, 32, 0, 0)
         }
-        ll.addView(btnSettings); ll.addView(btnToggle); ll.addView(status)
+        ll.addView(btnSettings); ll.addView(btnToggle); ll.addView(btnResume); ll.addView(status)
         setContentView(ll)
 
         h.postDelayed(object : Runnable {
