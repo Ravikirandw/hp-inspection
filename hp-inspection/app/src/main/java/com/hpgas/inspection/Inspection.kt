@@ -113,35 +113,43 @@ object NodeFinder {
         findFirst(root) { norm(it.text).contains(norm(text), ignoreCase = true) && boundsOk(it) }
 
     fun findAnswerRadio(root: AccessibilityNodeInfo, question: String, answer: String): AccessibilityNodeInfo? {
-        val q = byTextContains(root, question) ?: return null
+        // Match the question text, then choose the nearest matching RadioButton
+        // by vertical screen position. This mirrors the proven PowerShell logic
+        // and does not depend on Android exposing a RadioGroup in the tree.
+        val q = findFirst(root) {
+            val visibleText = norm(it.text)
+            val description = norm(it.contentDescription)
+            (visibleText.contains(norm(question), ignoreCase = true) ||
+                description.contains(norm(question), ignoreCase = true)) &&
+                boundsOk(it)
+        } ?: return null
+
         val questionBounds = Rect()
         q.getBoundsInScreen(questionBounds)
+        val questionCenterY = questionBounds.centerY()
 
-        // HP Gas places the question TextView and its RadioGroup in sibling
-        // LinearLayouts. Do not rely on the RadioGroup being an ancestor.
-        var bestGroup: AccessibilityNodeInfo? = null
-        var bestGap = Int.MAX_VALUE
+        var best: AccessibilityNodeInfo? = null
+        var bestDistance = Int.MAX_VALUE
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         while (queue.isNotEmpty()) {
             val node = queue.removeFirst()
-            if (node.className == "android.widget.RadioGroup" && boundsOk(node)) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                val gap = r.top - questionBounds.bottom
-                if (gap in -10..180 && gap < bestGap) {
-                    bestGap = gap
-                    bestGroup = node
+            if (node.className == "android.widget.RadioButton" &&
+                norm(node.text).equals(answer, ignoreCase = true) &&
+                node.isEnabled && boundsOk(node)) {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                val distance = kotlin.math.abs(bounds.centerY() - questionCenterY)
+                if (distance < bestDistance) {
+                    bestDistance = distance
+                    best = node
                 }
             }
             for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
         }
 
-        val group = bestGroup ?: return null
-        return findFirst(group) {
-            it.className == "android.widget.RadioButton" &&
-            norm(it.text) == answer && it.isEnabled && boundsOk(it)
-        }
+        // The PowerShell workflow uses a 180px vertical matching window too.
+        return best?.takeIf { bestDistance <= 180 }
     }
 
     fun chooseDropdown(root: AccessibilityNodeInfo, labelContains: String): AccessibilityNodeInfo? {
