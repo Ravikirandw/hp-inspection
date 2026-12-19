@@ -221,6 +221,7 @@ class Workflow(private val svc: AccessibilityService) {
     private var signatureSubmitted = false
     private var waitListStart = 0L
     private var regMakeSelected = false
+    private var regMakePopupOpened = false
     private var regFieldsFilled = false
     private var personalFilled = false
 
@@ -433,6 +434,36 @@ class Workflow(private val svc: AccessibilityService) {
     }
 
     private fun handleRegulator(root: AccessibilityNodeInfo) {
+        // Android exposes an open Spinner popup as a separate root window.
+        // Handle it before searching for regulator questions, which are
+        // temporarily absent from that popup-only accessibility tree.
+        val hpcl = NodeFinder.findDropdownItem(root, "HPCL")
+        if (hpcl != null) {
+            if (hpcl.isChecked) {
+                // Hpcl is already selected. Dismiss the popup rather than
+                // repeatedly tapping the checked row.
+                val closed = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                log("HPCL already checked; closing dropdown: " + closed)
+            } else {
+                tapNode(hpcl)
+                log("Tapped HPCL option; waiting for selection to settle")
+            }
+            return
+        }
+
+        // Confirm selection only after the popup disappears and the normal
+        // Regulator page is visible again.
+        if (regMakePopupOpened) {
+            if (NodeFinder.byTextContains(root, Selectors.Q_REG_AWARE) != null) {
+                regMakeSelected = true
+                regMakePopupOpened = false
+                log("Regulator Make dropdown closed — HPCL selection confirmed")
+            } else {
+                log("Waiting for Regulator page after dropdown")
+                return
+            }
+        }
+
         val answers = listOf(
             Selectors.Q_REG_AWARE to "Yes",
             Selectors.Q_REG_HPGAS to "Yes",
@@ -441,20 +472,13 @@ class Workflow(private val svc: AccessibilityService) {
         if (!ensureAnswers(root, answers)) return
 
         if (!regMakeSelected) {
-            val hpcl = NodeFinder.findDropdownItem(root, "HPCL")
-            if (hpcl != null) {
-                // Spinner popup rows can report ACTION_CLICK success without
-                // actually dismissing the popup. Use a screen-coordinate tap
-                // on the visible Hpcl row instead.
-                tapNode(hpcl)
-                regMakeSelected = true
-                log("Tapped HPCL dropdown row — waiting for popup to close")
-                return
-            }
             val sp = NodeFinder.chooseDropdown(root, Selectors.Q_REG_MAKE)
             if (sp != null) {
                 reliableClick(sp, "reg_make_spinner")
+                regMakePopupOpened = true
                 log("Regulator Make dropdown opened")
+            } else {
+                log("Regulator Make dropdown not found")
             }
             return
         }
