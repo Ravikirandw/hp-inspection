@@ -222,6 +222,8 @@ class Workflow(private val svc: AccessibilityService) {
     private var waitListStart = 0L
     private var regMakeSelected = false
     private var regMakePopupOpened = false
+    private var regHpclTapSent = false
+    private var regPopupBackSent = false
     private var regFieldsFilled = false
     private var personalFilled = false
 
@@ -440,13 +442,21 @@ class Workflow(private val svc: AccessibilityService) {
         val hpcl = NodeFinder.findDropdownItem(root, "HPCL")
         if (hpcl != null) {
             if (hpcl.isChecked) {
-                // Hpcl is already selected. Dismiss the popup rather than
-                // repeatedly tapping the checked row.
-                val closed = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                log("HPCL already checked; closing dropdown: " + closed)
-            } else {
+                // The checked row already represents the selected make.
+                // Request Back only once while this popup is open.
+                if (!regPopupBackSent) {
+                    regPopupBackSent = true
+                    val closed = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    log("HPCL already checked; closing dropdown once: " + closed)
+                }
+            } else if (!regHpclTapSent) {
+                // Send exactly one selection tap. Do not repeat on the
+                // 550ms polling cycle while Android updates the Spinner.
+                regHpclTapSent = true
                 tapNode(hpcl)
-                log("Tapped HPCL option; waiting for selection to settle")
+                log("HPCL tapped once; waiting for popup to update")
+            } else {
+                log("HPCL tap already sent — waiting, no repeat")
             }
             return
         }
@@ -457,6 +467,8 @@ class Workflow(private val svc: AccessibilityService) {
             if (NodeFinder.byTextContains(root, Selectors.Q_REG_AWARE) != null) {
                 regMakeSelected = true
                 regMakePopupOpened = false
+                regHpclTapSent = false
+                regPopupBackSent = false
                 log("Regulator Make dropdown closed — HPCL selection confirmed")
             } else {
                 log("Waiting for Regulator page after dropdown")
@@ -476,6 +488,8 @@ class Workflow(private val svc: AccessibilityService) {
             if (sp != null) {
                 reliableClick(sp, "reg_make_spinner")
                 regMakePopupOpened = true
+                regHpclTapSent = false
+                regPopupBackSent = false
                 log("Regulator Make dropdown opened")
             } else {
                 log("Regulator Make dropdown not found")
