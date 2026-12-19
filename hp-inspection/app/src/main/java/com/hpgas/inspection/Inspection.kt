@@ -166,7 +166,9 @@ object NodeFinder {
 
     fun findDropdownItem(root: AccessibilityNodeInfo, choice: String): AccessibilityNodeInfo? =
         findFirst(root) {
-            it.viewIdResourceName == Selectors.TEXT1 && norm(it.text) == choice && boundsOk(it)
+            it.viewIdResourceName == Selectors.TEXT1 &&
+                norm(it.text).equals(choice, ignoreCase = true) &&
+                it.isEnabled && boundsOk(it)
         }
 
     fun setText(node: AccessibilityNodeInfo, value: String): Boolean {
