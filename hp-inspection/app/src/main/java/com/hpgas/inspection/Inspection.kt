@@ -211,6 +211,7 @@ class Workflow(private val svc: AccessibilityService) {
     private var regulatorSaved = false
     private var hoseSaved = false
     private var hoseDateSet = false
+    private var year2030TapSent = false
     private var stoveSaved = false
     private var stoveTypeSet = false
     private var generalSaved = false
@@ -566,9 +567,18 @@ class Workflow(private val svc: AccessibilityService) {
                 it.viewIdResourceName == Selectors.TEXT1 && NodeFinder.norm(it.text) == "2030"
             }
             if (y != null) {
-                reliableClick(y, "year_2030")
-                log("Year 2030 selected")
+                if (!year2030TapSent) {
+                    // Use one real screen tap for the year row. Do not repeat
+                    // on every 550ms poll if the picker has not updated yet.
+                    year2030TapSent = true
+                    tapNode(y)
+                    log("Tapped year 2030 once — waiting for year list to close")
+                } else {
+                    log("Year 2030 tap already sent — waiting for picker update")
+                }
                 return
+            } else {
+                year2030TapSent = false
             }
             val r = Rect(); yearList.getBoundsInScreen(r)
             swipe(r.centerX().toFloat(), r.bottom - 100f, r.centerX().toFloat(), r.top + 100f, 300)
@@ -580,6 +590,7 @@ class Workflow(private val svc: AccessibilityService) {
                 reliableClick(root, Selectors.OK, "year_ok")
                 log("Date OK — 2030 set")
             } else {
+                year2030TapSent = false
                 reliableClick(yearHdr, "year_hdr")
                 log("Opening year list")
             }
@@ -588,6 +599,7 @@ class Workflow(private val svc: AccessibilityService) {
         val field = NodeFinder.findHoseValidityField(root)
         if (field != null) {
             hoseDateSet = true
+            year2030TapSent = false
             actionClickTried.clear()
             state = State.Hose
             log("Date picker closed — resume Hose")
