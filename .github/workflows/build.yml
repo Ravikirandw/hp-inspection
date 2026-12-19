@@ -14,9 +14,8 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
-
-      - name: Accept licenses
-        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -24,11 +23,11 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Install Gradle 8.7
+      - name: Install Gradle 8.11.1
         run: |
-          curl -sSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
+          curl -sSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
           sudo unzip -q /tmp/gradle.zip -d /opt
-          sudo ln -sf /opt/gradle-8.7/bin/gradle /usr/local/bin/gradle
+          sudo ln -sf /opt/gradle-8.11.1/bin/gradle /usr/local/bin/gradle
           gradle --version
 
       - name: Build Debug APK

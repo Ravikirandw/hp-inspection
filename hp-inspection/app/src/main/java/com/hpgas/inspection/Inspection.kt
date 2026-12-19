@@ -113,20 +113,43 @@ object NodeFinder {
         findFirst(root) { norm(it.text).contains(norm(text), ignoreCase = true) && boundsOk(it) }
 
     fun findAnswerRadio(root: AccessibilityNodeInfo, question: String, answer: String): AccessibilityNodeInfo? {
-        val q = byTextContains(root, question) ?: return null
-        var container: AccessibilityNodeInfo? = q.parent
-        repeat(5) {
-            if (container == null) return null
-            val rg = findFirst(container) { it.className == "android.widget.RadioGroup" }
-            if (rg != null) {
-                return findFirst(rg) {
-                    it.className == "android.widget.RadioButton" &&
-                    norm(it.text) == answer && it.isEnabled && boundsOk(it)
+        // Match the question text, then choose the nearest matching RadioButton
+        // by vertical screen position. This mirrors the proven PowerShell logic
+        // and does not depend on Android exposing a RadioGroup in the tree.
+        val q = findFirst(root) {
+            val visibleText = norm(it.text)
+            val description = norm(it.contentDescription)
+            (visibleText.contains(norm(question), ignoreCase = true) ||
+                description.contains(norm(question), ignoreCase = true)) &&
+                boundsOk(it)
+        } ?: return null
+
+        val questionBounds = Rect()
+        q.getBoundsInScreen(questionBounds)
+        val questionCenterY = questionBounds.centerY()
+
+        var best: AccessibilityNodeInfo? = null
+        var bestDistance = Int.MAX_VALUE
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            if (node.className == "android.widget.RadioButton" &&
+                norm(node.text).equals(answer, ignoreCase = true) &&
+                node.isEnabled && boundsOk(node)) {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                val distance = kotlin.math.abs(bounds.centerY() - questionCenterY)
+                if (distance < bestDistance) {
+                    bestDistance = distance
+                    best = node
                 }
             }
-            container = container.parent
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
         }
-        return null
+
+        // The PowerShell workflow uses a 180px vertical matching window too.
+        return best?.takeIf { bestDistance <= 180 }
     }
 
     fun chooseDropdown(root: AccessibilityNodeInfo, labelContains: String): AccessibilityNodeInfo? {
@@ -143,7 +166,9 @@ object NodeFinder {
 
     fun findDropdownItem(root: AccessibilityNodeInfo, choice: String): AccessibilityNodeInfo? =
         findFirst(root) {
-            it.viewIdResourceName == TEXT1 && norm(it.text) == choice && boundsOk(it)
+            it.viewIdResourceName == Selectors.TEXT1 &&
+                norm(it.text).equals(choice, ignoreCase = true) &&
+                it.isEnabled && boundsOk(it)
         }
 
     fun setText(node: AccessibilityNodeInfo, value: String): Boolean {
@@ -247,16 +272,31 @@ class Workflow(private val svc: AccessibilityService) {
     private fun tapNode(node: AccessibilityNodeInfo) {
         val r = Rect()
         node.getBoundsInScreen(r)
-        if (r.width() <= 0 || r.height() <= 0) return
+        if (r.width() <= 0 || r.height() <= 0) {
+            log("TAP FAILED: invalid bounds " + r)
+            return
+        }
         val x = r.exactCenterX()
         val y = r.exactCenterY()
-        svc.dispatchGesture(
-            GestureDescription.Builder().addStroke(
+        val gesture = GestureDescription.Builder()
+            .addStroke(
                 GestureDescription.StrokeDescription(
-                    Path().apply { moveTo(x, y); lineTo(x + 1f, y + 1f) }, 0, 60
+                    Path().apply { moveTo(x, y); lineTo(x + 0.1f, y + 0.1f) },
+                    0,
+                    120
                 )
-            ).build(), null, null
-        )
+            )
+            .build()
+        val accepted = svc.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) {
+                log("SCREEN TAP completed at " + x.toInt() + "," + y.toInt())
+            }
+            override fun onCancelled(gestureDescription: GestureDescription) {
+                log("SCREEN TAP CANCELLED at " + x.toInt() + "," + y.toInt())
+            }
+        }, null)
+        log("SCREEN TAP " + (if (accepted) "dispatched" else "REJECTED") +
+            " at " + x.toInt() + "," + y.toInt() + " bounds=" + r)
     }
 
     private fun reliableClick(node: AccessibilityNodeInfo, key: String) {
@@ -290,6 +330,18 @@ class Workflow(private val svc: AccessibilityService) {
             log("ERROR: ivInspect did not reappear within 45s — stopping")
             active = false
             return
+        }
+
+        // The HP Gas screen can advance to Regulator even when the Next
+        // click does not produce the expected state transition. Detect the
+        // visible Regulator question in the active accessibility tree and
+        // recover the workflow state without changing Cylinder answer logic.
+        if (state == State.Cylinder &&
+            NodeFinder.byTextContains(root, Selectors.Q_REG_AWARE) != null) {
+            state = State.Regulator
+            cylinderSaved = false
+            actionClickTried.clear()
+            log("Detected Regulator page — state corrected")
         }
 
         when (state) {
@@ -337,18 +389,19 @@ class Workflow(private val svc: AccessibilityService) {
             }
             if (rb.isChecked) continue
 
-            val key = "ans|$q|$a"
-            if (key !in actionClickTried) {
-                actionClickTried.add(key)
-                val ok = rb.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                log("Select $q=$a (${if (ok) "ACTION" else "tap"})")
-                if (!ok) tapNode(rb)
-            } else {
-                tapNode(rb)
-                log("Tap $q=$a")
+            // Use a real screen-coordinate tap on the RadioButton itself.
+            // Some HP Gas RadioButtons report ACTION_CLICK success without changing selection.
+            val bounds = Rect()
+            rb.getBoundsInScreen(bounds)
+            if (bounds.width() < 60 || bounds.height() < 20) {
+                log("Radio button has invalid bounds: $q")
+                return false
             }
+            tapNode(rb)
+            log("Tapping $a for: $q at ${bounds.centerX()},${bounds.centerY()} — waiting to verify")
             return false
         }
+        log("All visible answers verified")
         return true
     }
 
@@ -597,15 +650,17 @@ class Workflow(private val svc: AccessibilityService) {
     }
 
     private fun handlePersonal(root: AccessibilityNodeInfo) {
-        if (!personalFilled) {
-            NodeFinder.byId(root, Selectors.ET_MOBILE)?.let { NodeFinder.setText(it, "9634578946") }
-            NodeFinder.byId(root, Selectors.ET_BIRTH)?.let { NodeFinder.setText(it, "01011997") }
-            svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            personalFilled = true
-            scrollAttempts = 0
-            state = State.PersonalScroll
-            log("Personal filled — scrolling for Save")
-        }
+        // Personal data is private and must be entered and checked by the user.
+        active = false
+        log("PAUSED: Enter and verify personal details in HP Gas, then tap Resume after Personal Info.")
+    }
+
+    fun resumeAfterPersonalInfo() {
+        state = State.UploadPhoto
+        active = true
+        actionClickTried.clear()
+        startTick()
+        log("Resumed after personal information")
     }
 
     private fun handlePersonalScroll(root: AccessibilityNodeInfo) {
@@ -679,41 +734,15 @@ class Workflow(private val svc: AccessibilityService) {
     }
 
     private fun handleSignature(root: AccessibilityNodeInfo) {
-        val b = NodeFinder.byId(root, Selectors.BTN_SIG)
-        if (b != null) {
-            reliableClick(b, "sig_open")
-            state = State.SignatureCanvas
-            actionClickTried.clear()
-            log("Signature dialog opened")
-        }
+        // A signature is a legal attestation; keep signing and final submission manual.
+        active = false
+        log("PAUSED: Complete the signature yourself in HP Gas. Review and submit manually.")
     }
 
     private fun handleSignatureCanvas(root: AccessibilityNodeInfo) {
-        if (signatureSubmitted) return
-        val canvas = NodeFinder.byId(root, Selectors.SIG_CANVAS) ?: return
-        signatureSubmitted = true
-        val r = Rect()
-        canvas.getBoundsInScreen(r)
-        svc.dispatchGesture(
-            GestureDescription.Builder().addStroke(
-                GestureDescription.StrokeDescription(
-                    Path().apply {
-                        moveTo(r.exactCenterX(), r.exactCenterY())
-                        lineTo(r.exactCenterX() + 2f, r.exactCenterY() + 1f)
-                    }, 0, 80
-                )
-            ).build(), null, null
-        )
-        log("Signature canvas tapped")
-        h.postDelayed({
-            val r2 = svc.rootInActiveWindow
-            if (r2 != null) {
-                reliableClick(r2, Selectors.SIG_SUBMIT, "sig_submit")
-                state = State.Submit
-                actionClickTried.clear()
-                log("Signature submitted → Submit")
-            }
-        }, 350L)
+        // Signature entry and confirmation are intentionally user-controlled.
+        active = false
+        log("PAUSED: Signature entry is manual. Review and submit the inspection yourself.")
     }
 
     private fun handleSubmit(root: AccessibilityNodeInfo) {
@@ -745,11 +774,19 @@ class InspectionAccessibilityService : AccessibilityService() {
     lateinit var workflow: Workflow
         private set
 
+    fun startWorkflow() {
+        if (::workflow.isInitialized) workflow.startTick()
+    }
+
+    fun resumeAfterPersonalInfo() {
+        if (::workflow.isInitialized) workflow.resumeAfterPersonalInfo()
+    }
+
     override fun onServiceConnected() {
         workflow = Workflow(this)
         Workflow.serviceInstance = this
-        Workflow.active = true
-        workflow.startTick()
+        // Do not start an inspection automatically when Accessibility is enabled.
+        Workflow.active = false
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -781,8 +818,17 @@ class MainActivity : AppCompatActivity() {
                 Workflow.active = !Workflow.active
                 if (Workflow.active) {
                     Workflow.serviceInstance?.let { svc ->
-                        if (::svc.workflow.isInitialized) svc.workflow.startTick()
+                        svc.startWorkflow()
                     }
+                }
+                status.text = "Active: ${Workflow.active}"
+            }
+        }
+        val btnResume = Button(this).apply {
+            text = "3. Resume after Personal Info"
+            setOnClickListener {
+                Workflow.serviceInstance?.let { service ->
+                    service.resumeAfterPersonalInfo()
                 }
                 status.text = "Active: ${Workflow.active}"
             }
@@ -791,7 +837,7 @@ class MainActivity : AppCompatActivity() {
             text = "Enable HP Inspection in Accessibility, then Start"
             setPadding(0, 32, 0, 0)
         }
-        ll.addView(btnSettings); ll.addView(btnToggle); ll.addView(status)
+        ll.addView(btnSettings); ll.addView(btnToggle); ll.addView(btnResume); ll.addView(status)
         setContentView(ll)
 
         h.postDelayed(object : Runnable {
