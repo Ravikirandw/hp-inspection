@@ -443,9 +443,12 @@ class Workflow(private val svc: AccessibilityService) {
         if (!regMakeSelected) {
             val hpcl = NodeFinder.findDropdownItem(root, "HPCL")
             if (hpcl != null) {
-                reliableClick(hpcl, "reg_hpcl")
+                // Spinner popup rows can report ACTION_CLICK success without
+                // actually dismissing the popup. Use a screen-coordinate tap
+                // on the visible Hpcl row instead.
+                tapNode(hpcl)
                 regMakeSelected = true
-                log("HPCL selected")
+                log("Tapped HPCL dropdown row — waiting for popup to close")
                 return
             }
             val sp = NodeFinder.chooseDropdown(root, Selectors.Q_REG_MAKE)
